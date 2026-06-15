@@ -23,11 +23,86 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
+import httpx
 from anthropic import AsyncAnthropic
 
 from core.intent_recognizer import IntentCategory, IntentRecognizer, UrgencyLevel
 
 logger = logging.getLogger(__name__)
+
+
+def _uses_openai_compatible_api(base_url: Optional[str], model: str) -> bool:
+    return model.startswith("deepseek") or bool(base_url and "deepseek" in base_url.lower())
+
+
+def _normalize_openai_base_url(base_url: Optional[str], model: str) -> str:
+    if not base_url:
+        if model.startswith("deepseek"):
+            return "https://api.deepseek.com"
+        return ""
+
+    normalized = base_url.rstrip("/")
+    if normalized.endswith("/anthropic"):
+        normalized = normalized[: -len("/anthropic")]
+    return normalized
+
+
+class ChatClient:
+    def __init__(self, api_key: str, base_url: Optional[str], model: str):
+        self._model = model
+        self._openai_compatible = _uses_openai_compatible_api(base_url, model)
+
+        if self._openai_compatible:
+            self._api_key = api_key
+            self._base_url = _normalize_openai_base_url(base_url, model)
+            self._anthropic: Optional[AsyncAnthropic] = None
+        else:
+            kwargs: Dict[str, Any] = {"api_key": api_key}
+            if base_url:
+                kwargs["base_url"] = base_url
+            self._anthropic = AsyncAnthropic(**kwargs)
+
+    async def create_message(
+        self,
+        *,
+        system: str,
+        messages: List[Dict[str, str]],
+        max_tokens: int,
+        temperature: float = 0.7,
+    ) -> str:
+        if not self._openai_compatible:
+            assert self._anthropic is not None
+            resp = await self._anthropic.messages.create(
+                model=self._model,
+                max_tokens=max_tokens,
+                system=system,
+                messages=messages,
+            )
+            return resp.content[0].text
+
+        openai_messages: List[Dict[str, str]] = []
+        if system:
+            openai_messages.append({"role": "system", "content": system})
+        openai_messages.extend(messages)
+
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{self._base_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self._api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": self._model,
+                    "messages": openai_messages,
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+        return str(data["choices"][0]["message"]["content"])
 
 
 # ── 数据结构 ──────────────────────────────────────────────────────────────────
@@ -102,7 +177,7 @@ class BaseAgent:
     agent_type: AgentType
     system_prompt: str
 
-    def __init__(self, client: AsyncAnthropic, model: str):
+    def __init__(self, client: ChatClient, model: str):
         self._client = client
         self._model  = model
         self.stats   = AgentStats()
@@ -144,13 +219,12 @@ class BaseAgent:
             messages.append({"role": "assistant", "content": "好的，我已了解背景信息。"})
         messages.append({"role": "user", "content": _clean(req.message)})
 
-        resp = await self._client.messages.create(
-            model=self._model,
+        return await self._client.create_message(
             max_tokens=1024,
             system=self.system_prompt,
             messages=messages,
+            temperature=0.7,
         )
-        return resp.content[0].text
 
     def _needs_escalation(self, content: str) -> bool:
         """检测 Agent 是否建议升级（简单关键词检测）。"""
@@ -209,10 +283,7 @@ class AgentOrchestrator:
         base_url: Optional[str] = None,
         model:    str = "claude-3-5-sonnet-20241022",
     ):
-        kwargs: Dict[str, Any] = {"api_key": api_key}
-        if base_url:
-            kwargs["base_url"] = base_url
-        client = AsyncAnthropic(**kwargs)
+        client = ChatClient(api_key=api_key, base_url=base_url, model=model)
 
         self._intent_recognizer = IntentRecognizer(api_key=api_key, base_url=base_url, model=model)
 
